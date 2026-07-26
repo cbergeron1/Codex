@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { Fragment, useState, useEffect, useRef, type ReactNode } from "react";
 import { archaeologyData } from "../data";
 
 type Artifact = {
@@ -46,6 +46,248 @@ type ExtractedLocation = {
   instances: number;
 };
 
+const STORAGE_VERSION = 1;
+const MAX_QUANTITY = 1_000_000;
+const MAX_SELECTED_ITEMS = 256;
+const MAX_TRACKED_ENTRIES = 256;
+const MAX_ID_LENGTH = 128;
+const MAX_STORAGE_VALUE_LENGTH = 1_000_000;
+const MAX_REQUIREMENT_LENGTH = 20_000;
+const MAX_ATTRIBUTE_LENGTH = 512;
+const MAX_SEARCH_LENGTH = 200;
+const WIKI_ORIGIN = "https://runescape.wiki";
+const WIKI_HOST = "runescape.wiki";
+const canonicalArtifacts = archaeologyData.artifacts as unknown as Artifact[];
+const canonicalCollections = archaeologyData.collections as unknown as Collection[];
+const canonicalArtifactMap = new Map(canonicalArtifacts.map((artifact) => [artifact.name, artifact]));
+const canonicalArtifactNames = new Set(canonicalArtifacts.map((artifact) => artifact.name));
+const canonicalCollectionMap = new Map(canonicalCollections.map((collection) => [collection.name, collection]));
+const canonicalMaterialNames = new Set(
+  (archaeologyData.materials as unknown as Array<{ name: string }>).map((material) => material.name),
+);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value.replace(
+    /&(?:amp|lt|gt|quot|apos|nbsp);|&#(?:x([0-9a-f]+)|([0-9]+));/gi,
+    (entity, hexadecimal, decimal) => {
+      if (entity.toLowerCase() === "&amp;") return "&";
+      if (entity.toLowerCase() === "&lt;") return "<";
+      if (entity.toLowerCase() === "&gt;") return ">";
+      if (entity.toLowerCase() === "&quot;") return '"';
+      if (entity.toLowerCase() === "&apos;") return "'";
+      if (entity.toLowerCase() === "&nbsp;") return "\u00a0";
+      const codePoint = hexadecimal ? Number.parseInt(hexadecimal, 16) : Number.parseInt(decimal, 10);
+      return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : entity;
+    },
+  );
+}
+
+function safeWikiExternalUrl(value: unknown, requiredPathPrefix?: string): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_ATTRIBUTE_LENGTH) return null;
+  try {
+    const parsed = new URL(value, WIKI_ORIGIN);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname !== WIKI_HOST ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.port !== ""
+    ) return null;
+    if (requiredPathPrefix && !parsed.pathname.startsWith(requiredPathPrefix)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function safeAttributeMap(source: string): Map<string, string> {
+  const attributes = new Map<string, string>();
+  const pattern = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+))/g;
+  for (const match of source.matchAll(pattern)) {
+    attributes.set(match[1].toLowerCase(), decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? ""));
+  }
+  return attributes;
+}
+
+function safeDimension(value: string | undefined): number | undefined {
+  const parsed = Number.parseInt(value ?? "", 10);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 512 ? parsed : undefined;
+}
+
+function renderSafeRequirement(value: string): ReactNode[] {
+  if (value.length > MAX_REQUIREMENT_LENGTH) return [];
+
+  const nodes: ReactNode[] = [];
+  const tagPattern = /<!--[\s\S]*?-->|<\/?([A-Za-z][\w:-]*)([^>]*)>/g;
+  let activeHref: string | null = null;
+  let lastIndex = 0;
+  let nodeIndex = 0;
+
+  const pushText = (text: string) => {
+    const decoded = decodeHtmlEntities(text);
+    if (!decoded) return;
+    const key = "requirement-" + nodeIndex++;
+    nodes.push(activeHref ? (
+      <a key={key} href={activeHref} target="_blank" rel="noopener noreferrer">{decoded}</a>
+    ) : (
+      <Fragment key={key}>{decoded}</Fragment>
+    ));
+  };
+
+  for (const match of value.matchAll(tagPattern)) {
+    pushText(value.slice(lastIndex, match.index ?? 0));
+    const tag = match[1]?.toLowerCase();
+    const token = match[0];
+    const attributes = safeAttributeMap(match[2] ?? "");
+
+    if (token.startsWith("</")) {
+      if (tag === "a") activeHref = null;
+    } else if (tag === "a") {
+      activeHref = safeWikiExternalUrl(attributes.get("href"), "/w/");
+    } else if (tag === "img") {
+      const src = safeWikiExternalUrl(attributes.get("src"), "/images/");
+      if (src) {
+        const image = (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            key={"requirement-" + nodeIndex++}
+            src={src}
+            alt={attributes.get("alt")?.slice(0, MAX_ATTRIBUTE_LENGTH) ?? ""}
+            width={safeDimension(attributes.get("width"))}
+            height={safeDimension(attributes.get("height"))}
+          />
+        );
+        nodes.push(activeHref ? (
+          <a key={"requirement-link-" + nodeIndex++} href={activeHref} target="_blank" rel="noopener noreferrer">{image}</a>
+        ) : image);
+      } else if (attributes.get("alt")) {
+        pushText(attributes.get("alt") ?? "");
+      }
+    } else if (tag === "br") {
+      nodes.push(<br key={"requirement-" + nodeIndex++} />);
+    }
+    lastIndex = (match.index ?? 0) + token.length;
+  }
+  pushText(value.slice(lastIndex));
+  return nodes;
+}
+function normalizeStoredQuantity(value: unknown): number | "" | null {
+  if (value === "") return "";
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > MAX_QUANTITY) return null;
+  return value;
+}
+
+function validateSelectedArtifacts(value: unknown): SelectedArtifact[] | null {
+  if (!Array.isArray(value)) return null;
+  const selected: SelectedArtifact[] = [];
+  const ids = new Set<string>();
+  const names = new Set<string>();
+  for (const entry of value.slice(0, MAX_SELECTED_ITEMS)) {
+    if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0 || entry.id.length > MAX_ID_LENGTH) continue;
+    const rawArtifact = isRecord(entry.artifact) ? entry.artifact : null;
+    const name = rawArtifact && typeof rawArtifact.name === "string" ? rawArtifact.name : null;
+    const artifact = name ? canonicalArtifactMap.get(name) : undefined;
+    const quantity = normalizeStoredQuantity(entry.quantity);
+    if (!artifact || quantity === null || ids.has(entry.id) || names.has(artifact.name)) continue;
+    ids.add(entry.id);
+    names.add(artifact.name);
+    selected.push({ id: entry.id, artifact, quantity });
+  }
+  return selected;
+}
+
+function validateSelectedCollections(value: unknown): SelectedCollection[] | null {
+  if (!Array.isArray(value)) return null;
+  const selected: SelectedCollection[] = [];
+  const ids = new Set<string>();
+  const names = new Set<string>();
+  for (const entry of value.slice(0, MAX_SELECTED_ITEMS)) {
+    if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0 || entry.id.length > MAX_ID_LENGTH) continue;
+    const rawCollection = isRecord(entry.collection) ? entry.collection : null;
+    const name = rawCollection && typeof rawCollection.name === "string" ? rawCollection.name : null;
+    const collection = name ? canonicalCollectionMap.get(name) : undefined;
+    const quantity = normalizeStoredQuantity(entry.quantity);
+    if (!collection || quantity === null || ids.has(entry.id) || names.has(collection.name)) continue;
+    ids.add(entry.id);
+    names.add(collection.name);
+    selected.push({ id: entry.id, collection, quantity });
+  }
+  return selected;
+}
+
+function validateQuantityMap(value: unknown, allowedNames: Set<string>): Record<string, number | ""> | null {
+  if (!isRecord(value)) return null;
+  const validated: Record<string, number | ""> = {};
+  for (const [name, rawQuantity] of Object.entries(value).slice(0, MAX_TRACKED_ENTRIES)) {
+    const quantity = normalizeStoredQuantity(rawQuantity);
+    if (allowedNames.has(name) && quantity !== null) validated[name] = quantity;
+  }
+  return validated;
+}
+
+function removeStoredValue(key: string) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Storage may be disabled or unavailable in privacy-restricted browsers.
+  }
+}
+
+function readStoredValue<T>(key: string, validate: (value: unknown) => T | null): T | null {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+  if (raw === null) return null;
+  if (raw.length > MAX_STORAGE_VALUE_LENGTH) {
+    removeStoredValue(key);
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    let payload = parsed;
+    if (isRecord(parsed) && ("version" in parsed || "data" in parsed)) {
+      if (parsed.version !== STORAGE_VERSION || !("data" in parsed)) {
+        removeStoredValue(key);
+        return null;
+      }
+      payload = parsed.data;
+    }
+    const validated = validate(payload);
+    if (validated === null) removeStoredValue(key);
+    return validated;
+  } catch {
+    removeStoredValue(key);
+    return null;
+  }
+}
+
+function writeStoredValue(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ version: STORAGE_VERSION, data: value }));
+  } catch {
+    // Storage may be full or unavailable; the in-memory state remains usable.
+  }
+}
+
+function clampQuantity(value: number, minimum = 0): number {
+  const safeMinimum = Number.isFinite(minimum) ? Math.max(0, Math.min(MAX_QUANTITY, Math.floor(minimum))) : 0;
+  if (!Number.isFinite(value)) return safeMinimum;
+  return Math.max(safeMinimum, Math.min(MAX_QUANTITY, Math.floor(value)));
+}
+
+function parseQuantityInput(value: string, minimum = 0): number {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? clampQuantity(parsed, minimum) : clampQuantity(minimum, minimum);
+}
 const wikiUrl = (name: string) =>
   `https://runescape.wiki/w/${encodeURIComponent(name.replace(/ /g, "_"))}`;
 
@@ -134,8 +376,8 @@ function LocationTooltip({ mat, locations }: { mat: string, locations: Extracted
 
       <div className="tooltip-content location-content">
         <div className="location-sites">
-          {currentLoc.excavationUrl ? (
-            <a href={currentLoc.excavationUrl} target="_blank" rel="noopener noreferrer" className="excavation-link" tabIndex={-1}>
+          {safeWikiExternalUrl(currentLoc.excavationUrl, "/w/") ? (
+            <a href={safeWikiExternalUrl(currentLoc.excavationUrl, "/w/") ?? undefined} target="_blank" rel="noopener noreferrer" className="excavation-link" tabIndex={-1}>
               {currentLoc.excavationSite}
             </a>
           ) : (
@@ -151,7 +393,7 @@ function LocationTooltip({ mat, locations }: { mat: string, locations: Extracted
             <span className="reqs-label">Requirements:</span>
             <ul className="location-reqs">
               {currentLoc.requirements.map((reqHtml, idx) => (
-                <li key={idx} dangerouslySetInnerHTML={{ __html: reqHtml }} />
+                <li key={idx}>{renderSafeRequirement(reqHtml)}</li>
               ))}
             </ul>
           </div>
@@ -172,8 +414,8 @@ function LocationTooltip({ mat, locations }: { mat: string, locations: Extracted
 }
 
 export default function Home() {
-  const [allArtifacts] = useState<Artifact[]>(() => [...archaeologyData.artifacts] as unknown as Artifact[]);
-  const [allCollections] = useState<Collection[]>(() => [...archaeologyData.collections] as unknown as Collection[]);
+  const [allArtifacts] = useState<Artifact[]>(() => [...canonicalArtifacts]);
+  const [allCollections] = useState<Collection[]>(() => [...canonicalCollections]);
   const [selectedArtifacts, setSelectedArtifacts] = useState<SelectedArtifact[]>([]);
   const [selectedCollections, setSelectedCollections] = useState<SelectedCollection[]>([]);
   const [collectionArtifactExtras, setCollectionArtifactExtras] = useState<Record<string, number | "">>({});
@@ -198,63 +440,54 @@ export default function Home() {
   const [isInitialized, setIsInitialized] = useState(false);
 
   useEffect(() => {
-    const savedArtifacts = localStorage.getItem("codex_selectedArtifacts");
+    const savedArtifacts = readStoredValue("codex_selectedArtifacts", validateSelectedArtifacts);
     if (savedArtifacts) {
-      try {
-        // eslint-disable-next-line react-hooks/set-state-in-effect
-        setSelectedArtifacts(JSON.parse(savedArtifacts));
-      } catch (e) {
-        console.error("Failed to parse saved artifacts", e);
-      }
+      // Hydrate validated browser storage after the client becomes available.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setSelectedArtifacts(savedArtifacts);
     }
-    const savedCollections = localStorage.getItem("codex_selectedCollections");
+    const savedCollections = readStoredValue("codex_selectedCollections", validateSelectedCollections);
     if (savedCollections) {
-      try {
-        setSelectedCollections(JSON.parse(savedCollections));
-      } catch (e) {
-        console.error("Failed to parse saved collections", e);
-      }
+      setSelectedCollections(savedCollections);
     }
-    const savedCollectionArtifactExtras = localStorage.getItem("codex_collectionArtifactExtras");
+    const savedCollectionArtifactExtras = readStoredValue(
+      "codex_collectionArtifactExtras",
+      (value) => validateQuantityMap(value, canonicalArtifactNames),
+    );
     if (savedCollectionArtifactExtras) {
-      try {
-        setCollectionArtifactExtras(JSON.parse(savedCollectionArtifactExtras));
-      } catch (e) {
-        console.error("Failed to parse saved collection artifact extras", e);
-      }
+      setCollectionArtifactExtras(savedCollectionArtifactExtras);
     }
-    const savedMaterials = localStorage.getItem("codex_ownedMaterials");
+    const savedMaterials = readStoredValue(
+      "codex_ownedMaterials",
+      (value) => validateQuantityMap(value, canonicalMaterialNames),
+    );
     if (savedMaterials) {
-      try {
-        setOwnedMaterials(JSON.parse(savedMaterials));
-      } catch (e) {
-        console.error("Failed to parse saved materials", e);
-      }
+      setOwnedMaterials(savedMaterials);
     }
     setIsInitialized(true);
   }, []);
 
   useEffect(() => {
     if (isInitialized) {
-      localStorage.setItem("codex_selectedArtifacts", JSON.stringify(selectedArtifacts));
+      writeStoredValue("codex_selectedArtifacts", selectedArtifacts);
     }
   }, [selectedArtifacts, isInitialized]);
 
   useEffect(() => {
     if (isInitialized) {
-      localStorage.setItem("codex_selectedCollections", JSON.stringify(selectedCollections));
+      writeStoredValue("codex_selectedCollections", selectedCollections);
     }
   }, [selectedCollections, isInitialized]);
 
   useEffect(() => {
     if (isInitialized) {
-      localStorage.setItem("codex_collectionArtifactExtras", JSON.stringify(collectionArtifactExtras));
+      writeStoredValue("codex_collectionArtifactExtras", collectionArtifactExtras);
     }
   }, [collectionArtifactExtras, isInitialized]);
 
   useEffect(() => {
     if (isInitialized) {
-      localStorage.setItem("codex_ownedMaterials", JSON.stringify(ownedMaterials));
+      writeStoredValue("codex_ownedMaterials", ownedMaterials);
     }
   }, [ownedMaterials, isInitialized]);
 
@@ -262,7 +495,8 @@ export default function Home() {
   useEffect(() => {
     if (!isInitialized || allCollections.length === 0) return;
 
-// eslint-disable-next-line react-hooks/set-state-in-effect
+    // Refresh validated selections against the canonical in-memory dataset.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setSelectedCollections((previous) =>
       previous.map((selected) => {
         const freshCollection = allCollections.find((collection) => collection.name === selected.collection.name);
@@ -316,7 +550,7 @@ export default function Home() {
 
         const existing = rows.get(artifactName);
         if (existing) {
-          existing.minimumQuantity += quantity;
+          existing.minimumQuantity = clampQuantity(existing.minimumQuantity + quantity);
           if (!existing.collectionNames.includes(sc.collection.name)) {
             existing.collectionNames.push(sc.collection.name);
           }
@@ -324,7 +558,7 @@ export default function Home() {
           rows.set(artifactName, {
             artifact,
             collectionNames: [sc.collection.name],
-            minimumQuantity: quantity,
+            minimumQuantity: clampQuantity(quantity),
           });
         }
       });
@@ -437,8 +671,7 @@ export default function Home() {
       );
       return;
     }
-    const parsed = parseInt(newQty, 10);
-    const quantity = isNaN(parsed) || parsed < 0 ? 0 : parsed;
+    const quantity = parseQuantityInput(newQty);
     setSelectedArtifacts((prev) =>
       prev.map((sa) => (sa.id === id ? { ...sa, quantity } : sa))
     );
@@ -451,8 +684,7 @@ export default function Home() {
       );
       return;
     }
-    const parsed = parseInt(newQty, 10);
-    const quantity = isNaN(parsed) || parsed < 0 ? 0 : parsed;
+    const quantity = parseQuantityInput(newQty);
     setSelectedCollections((prev) =>
       prev.map((sc) => (sc.id === id ? { ...sc, quantity } : sc))
     );
@@ -464,11 +696,11 @@ export default function Home() {
       return;
     }
 
-    const parsed = parseInt(newQty, 10);
-    const quantity = isNaN(parsed) ? minimumQuantity : Math.max(minimumQuantity, parsed);
+    const safeMinimum = clampQuantity(minimumQuantity);
+    const quantity = parseQuantityInput(newQty, safeMinimum);
     setCollectionArtifactExtras((prev) => ({
       ...prev,
-      [artifactName]: quantity - minimumQuantity,
+      [artifactName]: quantity - safeMinimum,
     }));
   };
 
@@ -477,8 +709,7 @@ export default function Home() {
       setOwnedMaterials((prev) => ({ ...prev, [mat]: "" }));
       return;
     }
-    const parsed = parseInt(newQty, 10);
-    const quantity = isNaN(parsed) || parsed < 0 ? 0 : parsed;
+    const quantity = parseQuantityInput(newQty);
     setOwnedMaterials((prev) => ({ ...prev, [mat]: quantity }));
   };
 
@@ -555,7 +786,8 @@ export default function Home() {
 
   const highlightMatch = (text: string, query: string) => {
     if (!query) return text;
-    const parts = text.split(new RegExp(`(${query})`, "gi"));
+    const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const parts = text.split(new RegExp("(" + escapedQuery + ")", "gi"));
     return parts.map((part, index) =>
       part.toLowerCase() === query.toLowerCase() ? (
         <span key={index} style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
@@ -599,7 +831,7 @@ export default function Home() {
               placeholder={isLoading ? "Loading artifacts and collections..." : "Search for an artifact or collection..."}
               value={searchQuery}
               onChange={(e) => {
-                setSearchQuery(e.target.value);
+                setSearchQuery(e.target.value.slice(0, MAX_SEARCH_LENGTH));
                 setIsDropdownOpen(e.target.value.trim().length > 0);
                 setFocusedIndex(-1);
               }}
