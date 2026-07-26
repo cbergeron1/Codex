@@ -1,0 +1,59 @@
+[
+  {
+    "id": 226,
+    "name": "Amphora",
+    "materials": {
+      "Everlight silvthril": 34,
+      "Keramos": 46
+    },
+    "xp": 11666.7
+  },
+  {
+    "id": 227,
+    "name": "Kilaya",
+    "materials": {
+      "Compass rose": 40,
+      "Dragon metal": 46
+    },
+    "xp": 15000
+  },
+  {
+    "id": 228,
+    "name": "Manacles",
+    "materials": {
+      "Chaotic brimstone": 18,
+      "Eye of Dagon": 14,
+      "Third Age iron": 14
+    },
+    "xp": 1283.3
+  },
+  {
+    "id": 229,
+    "name": "Pasaha",
+    "materials": {
+      "Felt": 40,
+      "Goldrune": 34
+    },
+    "xp": 10888.9
+  },
+  {
+    "id": 230,
+    "name": "Trishula",
+    "materials": {
+      "Eye of Dagon": 30,
+      "Hellfire metal": 48,
+      "Third Age iron": 20
+    },
+    "xp": 23333.3
+  },
+  {
+    "id": 231,
+    "name": "Vazara",
+    "materials": {
+      "Compass rose": 28,
+      "Dragon metal": 30,
+      "Goldrune": 28
+    },
+    "xp": 15000
+  }
+]

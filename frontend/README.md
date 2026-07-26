@@ -15,6 +15,7 @@ npm run dev
 
 ```bash
 npm run lint
+npm run verify:data
 npx tsc --noEmit
 npm run build
 ```
