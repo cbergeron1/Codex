@@ -66,6 +66,10 @@ const canonicalMaterialNames = new Set(
   (archaeologyData.materials as unknown as Array<{ name: string }>).map((material) => material.name),
 );
 
+function normalizeSearchQuery(value: string): string {
+  return value.toLowerCase().replace(/\s*\(damaged\)\s*$/, "").trim();
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -518,12 +522,14 @@ export default function Home() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
+  const normalizedSearchQuery = normalizeSearchQuery(searchQuery);
+
   const searchResults: SearchResult[] = [
     ...allArtifacts
-      .filter((artifact) => artifact.name.toLowerCase().includes(searchQuery.toLowerCase()))
+      .filter((artifact) => artifact.name.toLowerCase().includes(normalizedSearchQuery))
       .map((artifact) => ({ type: "artifact" as const, item: artifact })),
     ...allCollections
-      .filter((collection) => collection.name.toLowerCase().includes(searchQuery.toLowerCase()))
+      .filter((collection) => collection.name.toLowerCase().includes(normalizedSearchQuery))
       .map((collection) => ({ type: "collection" as const, item: collection })),
   ].slice(0, 10);
 
